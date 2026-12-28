@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lakeside Clinic voice receptionist</title>
+<style>
+:root{--bg:#f3f5f9;--ink:#1b2438;--soft:#5a6479;--line:#d5dbe7;--card:#fff;--blue:#2447a8;--red:#b3261e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1060px;margin:auto;padding:26px 20px 50px;display:grid;grid-template-columns:minmax(0,1fr);gap:22px}
+h1{font-size:1.6rem;line-height:1.2;margin:0 0 6px}h2{font-size:1rem;margin:0 0 10px}
+p{margin:0}.soft{color:var(--soft)}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px}
+.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:16px}
+button,select,input{font:inherit;border-radius:8px;padding:10px 14px;border:1px solid #a9b3c7;background:#fff;color:inherit}
+button{cursor:pointer;font-weight:650}
+#call{background:var(--blue);border-color:var(--blue);color:#fff;min-width:120px}#call.live{background:var(--red);border-color:var(--red)}
+button:disabled,input:disabled,select:disabled{opacity:.5;cursor:not-allowed}
+:focus-visible{outline:3px solid #e0912f;outline-offset:2px}
+#state{font-weight:650}
+#log{height:380px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;margin-bottom:14px}
+.msg{max-width:82%;padding:9px 13px;border-radius:10px;background:#e9edf6;overflow-wrap:anywhere}
+.me{align-self:flex-end;background:var(--blue);color:#fff}.event{font-size:.9rem;color:var(--soft);background:none;padding:0 4px;max-width:100%}
+.cut{opacity:.65}.error{color:var(--red)}
+form{display:flex;gap:10px}form input{flex:1;min-width:0}
+dl{display:grid;grid-template-columns:1fr auto;gap:6px 14px;margin:0}dd{margin:0;font-variant-numeric:tabular-nums;font-weight:650}
+ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.side{display:grid;gap:22px;align-content:start}
+#notice{border-left:4px solid #e0912f;padding:8px 12px;background:#fff6e8;margin-top:14px}
+@media(min-width:820px){main{grid-template-columns:minmax(0,1.7fr) minmax(0,1fr)}.top{grid-column:1/-1}}
+</style>
+</head>
+<body>
+<main>
+<div class="top">
+  <h1>Lakeside Clinic voice receptionist</h1>
+  <p class="soft">Ask about timings or book an appointment. You can interrupt at any time. Headphones work best.</p>
+  <div class="controls">
+    <button id="call">Start call</button>
+    <label>Language <select id="lang">
+      <option value="en-IN">English</option><option value="ta-IN">Tamil</option>
+      <option value="te-IN">Telugu</option><option value="hi-IN">Hindi</option></select></label>
+    <span id="state" role="status">Not connected</span>
+  </div>
+  <p id="notice" hidden></p>
+</div>
+<section class="panel">
+  <h2>Conversation</h2>
+  <div id="log" aria-live="polite"></div>
+  <form id="typed"><input id="text" aria-label="Type instead of speaking" placeholder="Or type here" disabled autocomplete="off"><button disabled>Send</button></form>
+</section>
+<div class="side">
+  <section class="panel"><h2>Last reply timing</h2>
+    <dl><dt>End of speech detected</dt><dd id="t-end">-</dd><dt>First words written</dt><dd id="t-text">-</dd>
+    <dt>Voice started</dt><dd id="t-voice">-</dd><dt>Total wait</dt><dd id="t-total">-</dd></dl></section>
+  <section class="panel"><h2>Bookings</h2><ul id="bookings"></ul></section>
+  <section class="panel"><h2>Passed to staff</h2><ul id="handovers"></ul></section>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let live = false, callId = null, rec = null, turn = null, turnNo = 0, lastChange = 0, lastHeard = "";
+let echo = {text: "", until: 0};
+
+function setState(s) { $("state").textContent = s; }
+function notice(t) { $("notice").textContent = t; $("notice").hidden = !t; }
+function add(text, cls) {
+  const el = document.createElement("div");
+  el.className = "msg " + cls; el.textContent = text;
+  $("log").append(el); $("log").scrollTop = $("log").scrollHeight;
+  return el;
+}
+const ms = v => v == null ? "-" : `${Math.round(v)} ms`;
+const words = t => t.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s]/gu, "").split(/\s+/).filter(Boolean);
+
+// Without headphones the microphone also hears the agent. Drop text that is mostly its own words.
+function isEcho(text) {
+  if (performance.now() > echo.until) return false;
+  const own = new Set(words(echo.text)), said = words(text);
+  return said.length > 0 && said.filter(w => own.has(w)).length / said.length >= 0.6;
+}
+
+function voiceFor(lang) {
+  const all = speechSynthesis.getVoices();
+  return all.find(v => v.lang.replace("_", "-") === lang) || all.find(v => v.lang.startsWith(lang.slice(0, 2)));
+}
+
+function speak(t, sentence) {
+  const u = new SpeechSynthesisUtterance(sentence);
+  u.lang = $("lang").value; u.voice = voiceFor(u.lang) || null;
+  t.queue.push(u);                       // keep a reference, or Chrome may drop its events
+  u.onstart = () => {
+    if (turn !== t) return;
+    if (!t.voiceAt) { t.voiceAt = performance.now(); showTiming(t); }
+    echo = {text: echo.text + " " + sentence, until: Infinity};
+    setState("Speaking");
+  };
+  u.onend = () => { if (turn === t) { t.heard.push(sentence); t.left--; finish(t); } };
+  u.onerror = ev => {
+    if (turn === t) notice(`The voice could not play (${ev.error}). Click the page once and check your sound settings.`);
+    if (turn === t) { t.left--; finish(t); }
+  };
+  t.left++;
+  speechSynthesis.speak(u);
+}
+
+function finish(t) {
+  if (!t.done || t.left > 0) return;
+  turn = null; echo.until = performance.now() + 1500;
+  if (live) setState("Listening");
+}
+
+function showTiming(t) {
+  $("t-end").textContent = ms(t.endpoint); $("t-text").textContent = ms(t.firstText);
+  $("t-voice").textContent = ms(t.voiceAt && t.firstText != null ? t.voiceAt - t.sentAt - t.firstText : null);
+  $("t-total").textContent = ms(t.voiceAt ? t.voiceAt - t.sentAt + (t.endpoint || 0) : null);
+}
+
+// Stop talking at once and return what the caller had already heard.
+function interrupt(byCaller = true) {
+  if (!turn) return null;
+  const t = turn; turn = null;
+  t.abort.abort(); speechSynthesis.cancel();
+  echo.until = performance.now() + 700;
+  if (t.bubble) t.bubble.classList.add("cut");
+  if (byCaller) add("You interrupted", "event");
+  return t.heard.join(" ");
+}
+
+async function send(text, endpoint = null) {
+  const heard = interrupt() ?? pendingHeard; pendingHeard = null;
+  add(text, "me");
+  const t = turn = {no: ++turnNo, abort: new AbortController(), queue: [], heard: [], left: 0,
+                    done: false, sentAt: performance.now(), endpoint, firstText: null, voiceAt: 0, bubble: null};
+  echo = {text: "", until: 0};
+  setState("Thinking");
+  let buffer = "", partial = "";
+  try {
+    const res = await fetch("/api/turn", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({call_id: callId, text, heard}), signal: t.abort.signal});
+    if (!res.ok) throw new Error((await res.json()).error);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done || turn !== t) break;
+      partial += value;
+      const lines = partial.split("\n"); partial = lines.pop();
+      for (const line of lines) {
+        const e = JSON.parse(line);
+        if (e.type === "text") {
+          if (t.firstText == null) { t.firstText = performance.now() - t.sentAt; showTiming(t); }
+          t.bubble ??= add("", "agent"); t.bubble.textContent += e.text;
+          $("log").scrollTop = $("log").scrollHeight;
+          buffer += e.text;
+          // Speak each sentence as soon as it is complete.
+          const cut = buffer.match(/^[\s\S]*[.!?।](?=\s)/);
+          if (cut) { speak(t, cut[0].trim()); buffer = buffer.slice(cut[0].length); }
+        } else if (e.type === "tool") {
+          if (buffer.trim()) { speak(t, buffer.trim()); buffer = ""; if (t.bubble) t.bubble.textContent += " "; }
+          const names = {check_slots: "Checked free times", book_appointment: "Booking", handover_to_staff: "Passed to staff"};
+          add(`${names[e.name] || e.name}${e.is_error ? `: ${e.result.error}` : ""}`, "event");
+          refresh();
+        } else if (e.type === "error") add(e.text, "event error");
+      }
+    }
+    if (turn === t && buffer.trim()) speak(t, buffer.trim());
+  } catch (err) {
+    if (err.name !== "AbortError") add(err.message || "Connection lost", "event error");
+  }
+  t.done = true;
+  if (turn === t) finish(t);
+}
+let pendingHeard = null;
+
+function listen() {
+  rec = new Recognition();
+  rec.lang = $("lang").value; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = ev => {
+    for (let i = ev.resultIndex; i < ev.results.length; i++) {
+      const text = ev.results[i][0].transcript.trim();
+      if (!text || isEcho(text)) continue;
+      if (text !== lastHeard) { lastHeard = text; if (!ev.results[i].isFinal) lastChange = performance.now(); }
+      if (turn && turn.voiceAt) { pendingHeard = interrupt(); setState("Hearing you"); }  // barge-in on the first words
+      if (ev.results[i].isFinal) {
+        send(text, lastChange ? performance.now() - lastChange : null);
+        lastHeard = ""; lastChange = 0;
+      } else if (!turn) setState("Hearing you");
+    }
+  };
+  rec.onerror = ev => {
+    if (ev.error === "not-allowed" || ev.error === "service-not-allowed")
+      { rec = null; notice("Microphone access is blocked. Allow it in the address bar, or type below."); }
+    else if (ev.error === "network") { rec = null; notice("Speech recognition needs an internet connection. You can type below."); }
+    else if (ev.error === "audio-capture") { rec = null; notice("No microphone was found. You can type below."); }
+  };
+  rec.onend = () => { if (live && rec) try { rec.start(); } catch {} };   // Chrome stops after silence
+  rec.start();
+}
+
+async function refresh() {
+  const s = await (await fetch("/api/state")).json();
+  const fill = (id, items, empty) => $(id).replaceChildren(...(items.length ? items : [empty]).map(t => {
+    const li = document.createElement("li"); li.textContent = t; if (!items.length) li.className = "soft"; return li; }));
+  fill("bookings", s.bookings.map(b => `${b.patient_name}: ${b.doctor}, ${b.date} at ${b.time}`), "No bookings yet");
+  fill("handovers", s.handovers, "Nothing passed on yet");
+  return s;
+}
+
+$("call").onclick = async () => {
+  if (live) {
+    live = false; interrupt(false); pendingHeard = null; if (rec) rec.abort(); rec = null; setState("Call ended");
+  } else {
+    const res = await fetch("/api/call", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({language: $("lang").value})});
+    const body = await res.json();
+    if (!res.ok) return notice(body.error);
+    callId = body.call_id; live = true; $("log").replaceChildren(); setState("Listening");
+    if (Recognition) listen(); else notice("This browser has no speech recognition. Use Chrome, or type below.");
+    if (!voiceFor($("lang").value)) notice("This computer has no voice for that language. Add one in System Settings.");
+  }
+  $("call").textContent = live ? "End call" : "Start call"; $("call").classList.toggle("live", live);
+  $("lang").disabled = live || practice;
+  for (const el of $("typed").elements) el.disabled = !live;
+};
+$("typed").onsubmit = ev => { ev.preventDefault(); const v = $("text").value.trim(); if (v && live) { $("text").value = ""; send(v); } };
+let practice = false;
+refresh().then(s => { practice = s.practice; if (practice) { $("lang").disabled = true;
+  notice("Practice mode: replies are scripted in English. No AI is running."); } });
+speechSynthesis.getVoices();
+</script>
+</body>
+</html>
